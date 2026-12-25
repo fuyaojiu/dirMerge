@@ -18,8 +18,8 @@ concurrency:
 jobs:
   prepare:
     name: Test and prepare
-    # macOS runner 自带编译 Tauri 所需的系统库，不用额外安装
-    runs-on: macos-latest
+    # 不用 macOS runner：它数量紧张，经常要排队，只留给必须用它的打包任务
+    runs-on: ubuntu-22.04
     permissions:
       contents: write # 创建 Release 草稿
     outputs:
@@ -41,6 +41,11 @@ jobs:
             echo "::error::tag $TAG 与 package.json 的版本 $version 不一致"
             exit 1
           fi
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
 
       - uses: actions/setup-node@v7
         with:
@@ -84,12 +89,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS Apple Silicon
+          # 通用安装包，同时支持 Apple Silicon 和 Intel，只占用一台 macOS runner
+          - name: macOS Universal
             os: macos-latest
-            target: aarch64-apple-darwin
-          - name: macOS Intel
-            os: macos-latest
-            target: x86_64-apple-darwin
+            target: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
           - name: Windows x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -114,7 +118,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets || matrix.target }}
 
       - uses: swatinem/rust-cache@v2
         with:

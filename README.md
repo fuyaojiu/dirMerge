@@ -14,8 +14,7 @@
 
 | 系统 | 文件 |
 | --- | --- |
-| macOS（M 系列芯片） | `aarch64` 的 `.dmg` |
-| macOS（Intel 芯片） | `x64` 的 `.dmg` |
+| macOS（M 系列和 Intel 通用） | `.dmg` |
 | Windows（64 位） | `-setup.exe` 或 `.msi`，任选一个 |
 | Debian / Ubuntu | `.deb` |
 | Fedora / RHEL | `.rpm` |
@@ -179,8 +178,8 @@ git push origin v0.1.0
    ▼
 prepare   检查版本号 → 构建前端 → 运行 Rust 测试 → 创建 Release 草稿
    ▼
-build     四个任务并行打包，各自上传到草稿
-          macOS Apple Silicon / macOS Intel / Windows x64 / Linux x64
+build     三个任务并行打包，各自上传到草稿
+          macOS 通用（M 系列 + Intel）/ Windows x64 / Linux x64
    ▼
 publish   全部成功后，把草稿公开为最新版本
 ```
@@ -195,7 +194,7 @@ tag 只支持 `v1.2.3` 这种格式，不支持 `v1.2.3-beta.1`，因为 Windows
 
 ### 发版失败怎么办
 
-- **网络等临时问题**：在这次运行的页面点“Re-run failed jobs”，已成功的平台不用重新打包。
+- **临时问题**：例如网络出错，或 GitHub 的 macOS 机器紧张、任务没有分配到机器（提示 `The job was not acquired by Runner`）。在这次运行的页面点“Re-run failed jobs”，已成功的平台不用重新打包。
 - **代码或配置有问题**：修复并提交后，重新执行 `npm version patch` 和 `git push --follow-tags`，发布一个新版本。失败版本留下的草稿可以在 Releases 页面删除。
 
 ### 关于签名
