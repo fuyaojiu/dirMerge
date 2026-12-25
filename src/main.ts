@@ -13,6 +13,7 @@ type MergeReport = {
   pathConflicts: number;
   skippedCount: number;
   skippedEntries: string[];
+  cancelled: boolean;
 };
 
 type DuplicateEntry = {
@@ -30,7 +31,7 @@ type DuplicateNode = {
 
 type OperationMode = "copy" | "move";
 
-type ProgressStage = "scanning" | "merging" | "finished";
+type ProgressStage = "scanning" | "merging" | "cancelled" | "finished";
 type SearchProgressStage = "counting" | "searching" | "cancelled" | "finished";
 
 type MergeProgress = {
@@ -88,6 +89,7 @@ const state = {
   isSearching: false,
   isCancellingSearch: false,
   isMerging: false,
+  isCancellingMerge: false,
   operationMode: "move" as OperationMode,
   archiveDuplicates: false,
   lastErrorDetails: "",
@@ -103,6 +105,7 @@ const state = {
   searchSortRules: [{ field: "kind", direction: "asc" }] as SearchSortRule[],
 };
 
+const MERGE_CANCELLED_MESSAGE = "合并已停止";
 const SAME_DIRECTORY_MESSAGE = "原始文件夹和要合并的文件夹不能相同。";
 
 function requireElement<T extends HTMLElement>(selector: string): T {
@@ -157,6 +160,12 @@ function updateMergeButton() {
     !state.mergePath ||
     isSameDirectorySelected();
   mergeButton.textContent = state.isMerging ? "合并中..." : "开始合并";
+
+  const cancelMergeButton =
+    requireElement<HTMLButtonElement>("#cancel-merge-button");
+  cancelMergeButton.hidden = !state.isMerging;
+  cancelMergeButton.disabled = state.isCancellingMerge;
+  cancelMergeButton.textContent = state.isCancellingMerge ? "停止中..." : "停止";
 }
 
 function updateSearchButton() {
@@ -206,6 +215,10 @@ function getStatusDetail(status: AppStatus, message: string) {
 
   if (status === "running") {
     return "正在处理文件，请保持应用打开";
+  }
+
+  if (message === MERGE_CANCELLED_MESSAGE) {
+    return "已处理的文件会保留，其余文件未改动";
   }
 
   if (status === "success") {
@@ -330,9 +343,11 @@ function renderProgress(progress: MergeProgress) {
   requireElement<HTMLElement>("#progress-stage").textContent =
     progress.stage === "scanning"
       ? "扫描中"
-      : progress.stage === "finished"
-        ? "已完成"
-        : "合并中";
+      : progress.stage === "cancelled"
+        ? "已停止"
+        : progress.stage === "finished"
+          ? "已完成"
+          : "合并中";
 }
 
 function scheduleProgressRender(progress: MergeProgress) {
@@ -980,6 +995,7 @@ async function mergeDirectories() {
   }
 
   state.isMerging = true;
+  state.isCancellingMerge = false;
   syncOptionsFromControls();
   updateMergeButton();
   clearReport();
@@ -997,12 +1013,31 @@ async function mergeDirectories() {
 
     renderReport(report);
     clearErrorDetails();
-    setStatus("合并完成", "success");
+    setStatus(report.cancelled ? MERGE_CANCELLED_MESSAGE : "合并完成", "success");
   } catch (error) {
     setErrorStatus(error);
   } finally {
     state.isMerging = false;
+    state.isCancellingMerge = false;
     updateMergeButton();
+  }
+}
+
+async function cancelMerge() {
+  if (!state.isMerging || state.isCancellingMerge) {
+    return;
+  }
+
+  state.isCancellingMerge = true;
+  updateMergeButton();
+  setStatus("正在停止合并", "running");
+
+  try {
+    await invoke("cancel_merge");
+  } catch (error) {
+    state.isCancellingMerge = false;
+    updateMergeButton();
+    setErrorStatus(error);
   }
 }
 
@@ -1106,6 +1141,10 @@ window.addEventListener("DOMContentLoaded", () => {
   requireElement<HTMLButtonElement>("#merge-button").addEventListener(
     "click",
     mergeDirectories,
+  );
+  requireElement<HTMLButtonElement>("#cancel-merge-button").addEventListener(
+    "click",
+    cancelMerge,
   );
   requireElement<HTMLButtonElement>("#select-search-root").addEventListener(
     "click",

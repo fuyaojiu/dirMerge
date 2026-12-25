@@ -31,6 +31,7 @@ struct MergeReport {
     path_conflicts: usize,
     skipped_count: usize,
     skipped_entries: Vec<String>,
+    cancelled: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -83,6 +84,7 @@ struct MergeProgress {
 enum ProgressStage {
     Scanning,
     Merging,
+    Cancelled,
     Finished,
 }
 
@@ -140,6 +142,11 @@ enum SearchProgressStage {
 }
 
 #[derive(Clone, Default)]
+struct MergeCancelState {
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Default)]
 struct SearchCancelState {
     cancelled: Arc<AtomicBool>,
 }
@@ -175,6 +182,10 @@ impl ProgressReporter {
         if self.completed == self.total || self.should_emit() {
             self.emit(ProgressStage::Merging, path);
         }
+    }
+
+    fn cancel(&mut self) {
+        self.emit(ProgressStage::Cancelled, Path::new(""));
     }
 
     fn finish(&mut self) {
@@ -284,11 +295,14 @@ impl SearchProgressReporter {
 #[tauri::command]
 async fn merge_directories(
     app: AppHandle,
+    cancel_state: tauri::State<'_, MergeCancelState>,
     original_path: String,
     merge_path: String,
     operation_mode: OperationMode,
     archive_duplicates: bool,
 ) -> Result<MergeReport, String> {
+    cancel_state.cancelled.store(false, Ordering::SeqCst);
+    let cancel_flag = cancel_state.cancelled.clone();
     let task = tauri::async_runtime::spawn_blocking(move || {
         merge_directories_inner(
             original_path,
@@ -296,6 +310,7 @@ async fn merge_directories(
             operation_mode,
             archive_duplicates,
             Some(app),
+            &|| cancel_flag.load(Ordering::SeqCst),
         )
     });
 
@@ -340,6 +355,11 @@ async fn search_folder(
 }
 
 #[tauri::command]
+fn cancel_merge(cancel_state: tauri::State<'_, MergeCancelState>) {
+    cancel_state.cancelled.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
 fn cancel_search(cancel_state: tauri::State<'_, SearchCancelState>) {
     cancel_state.cancelled.store(true, Ordering::SeqCst);
 }
@@ -365,6 +385,7 @@ fn merge_directories_inner(
     operation_mode: OperationMode,
     archive_duplicates: bool,
     app: Option<AppHandle>,
+    should_cancel: &dyn Fn() -> bool,
 ) -> Result<MergeReport, MergeError> {
     merge_directories_validated(
         original_path,
@@ -372,7 +393,9 @@ fn merge_directories_inner(
         operation_mode,
         archive_duplicates,
     )
-    .and_then(|(original, incoming, options)| merge_directories_with_paths(original, incoming, options, app))
+    .and_then(|(original, incoming, options)| {
+        merge_directories_with_paths(original, incoming, options, app, should_cancel)
+    })
 }
 
 fn merge_directories_validated(
@@ -431,13 +454,21 @@ fn merge_directories_with_paths(
     incoming: PathBuf,
     options: MergeOptions,
     app: Option<AppHandle>,
+    should_cancel: &dyn Fn() -> bool,
 ) -> Result<MergeReport, MergeError> {
     let mut report = MergeReport::default();
     let mut progress = ProgressReporter::new(app);
     progress.emit(ProgressStage::Scanning, Path::new(""));
     progress.set_total(
-        count_merge_tasks(&incoming).map_err(|error| MergeError::from_io("扫描失败。", error))?,
+        count_merge_tasks(&incoming, should_cancel)
+            .map_err(|error| MergeError::from_io("扫描失败。", error))?,
     );
+
+    if should_cancel() {
+        report.cancelled = true;
+        progress.cancel();
+        return Ok(report);
+    }
 
     merge_folder_contents(
         &incoming,
@@ -446,9 +477,15 @@ fn merge_directories_with_paths(
         &options,
         &mut report,
         &mut progress,
+        should_cancel,
     )
     .map_err(|error| MergeError::from_io("合并失败。", error))?;
-    progress.finish();
+
+    if report.cancelled {
+        progress.cancel();
+    } else {
+        progress.finish();
+    }
 
     Ok(report)
 }
@@ -809,10 +846,17 @@ fn merge_folder_contents(
     options: &MergeOptions,
     report: &mut MergeReport,
     progress: &mut ProgressReporter,
+    should_cancel: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     create_dir_all(target_dir)?;
 
     for entry in read_dir(source_dir)? {
+        // 只在处理下一项之前停止，正在处理的文件总是完整的。
+        if report.cancelled || should_cancel() {
+            report.cancelled = true;
+            break;
+        }
+
         let entry = read_dir_entry(entry, source_dir)?;
         let file_type = dir_entry_file_type(&entry)?;
         let source_path = entry.path();
@@ -835,6 +879,7 @@ fn merge_folder_contents(
                 options,
                 report,
                 progress,
+                should_cancel,
             )?;
         } else if file_type.is_file() {
             merge_file_entry(
@@ -863,9 +908,18 @@ fn merge_directory_entry(
     options: &MergeOptions,
     report: &mut MergeReport,
     progress: &mut ProgressReporter,
+    should_cancel: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     match file_type(target_path)? {
-        None => transfer_directory(source_path, target_path, relative_path, options, report, progress),
+        None => transfer_directory(
+            source_path,
+            target_path,
+            relative_path,
+            options,
+            report,
+            progress,
+            should_cancel,
+        ),
         Some(existing_type) if existing_type.is_dir() => {
             report.merged_dirs += 1;
             progress.tick(relative_path);
@@ -876,6 +930,7 @@ fn merge_directory_entry(
                 options,
                 report,
                 progress,
+                should_cancel,
             )?;
 
             if options.operation_mode == OperationMode::Move {
@@ -978,12 +1033,19 @@ fn transfer_directory(
     options: &MergeOptions,
     report: &mut MergeReport,
     progress: &mut ProgressReporter,
+    should_cancel: &dyn Fn() -> bool,
 ) -> io::Result<()> {
     create_dir_all(target_dir)?;
     report.created_dirs += 1;
     progress.tick(relative_dir);
 
     for entry in read_dir(source_dir)? {
+        // 只在处理下一项之前停止，正在处理的文件总是完整的。
+        if report.cancelled || should_cancel() {
+            report.cancelled = true;
+            break;
+        }
+
         let entry = read_dir_entry(entry, source_dir)?;
         let file_type = dir_entry_file_type(&entry)?;
         let source_path = entry.path();
@@ -999,7 +1061,15 @@ fn transfer_directory(
         }
 
         if file_type.is_dir() {
-            transfer_directory(&source_path, &target_path, &relative_path, options, report, progress)?;
+            transfer_directory(
+                &source_path,
+                &target_path,
+                &relative_path,
+                options,
+                report,
+                progress,
+                should_cancel,
+            )?;
         } else if file_type.is_file() {
             transfer_file(&source_path, &target_path, &relative_path, options, report)?;
             progress.tick(&relative_path);
@@ -1016,16 +1086,20 @@ fn transfer_directory(
     Ok(())
 }
 
-fn count_merge_tasks(source_dir: &Path) -> io::Result<usize> {
+fn count_merge_tasks(source_dir: &Path, should_cancel: &dyn Fn() -> bool) -> io::Result<usize> {
     let mut count = 0;
 
     for entry in read_dir(source_dir)? {
+        if should_cancel() {
+            break;
+        }
+
         let entry = read_dir_entry(entry, source_dir)?;
         let file_type = dir_entry_file_type(&entry)?;
         count += 1;
 
         if file_type.is_dir() {
-            count += count_merge_tasks(&entry.path())?;
+            count += count_merge_tasks(&entry.path(), should_cancel)?;
         }
     }
 
@@ -1226,11 +1300,13 @@ fn format_skipped_path(path: &Path) -> String {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(MergeCancelState::default())
         .manage(SearchCancelState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             merge_directories,
+            cancel_merge,
             search_folder,
             cancel_search,
             reveal_in_folder,
@@ -1304,8 +1380,79 @@ mod tests {
             operation_mode,
             archive_duplicates,
             None,
+            &|| false,
         )
         .expect("merge should succeed")
+    }
+
+    fn move_test_dirs_until(dirs: &TestDirs, should_cancel: &dyn Fn() -> bool) -> MergeReport {
+        merge_directories_inner(
+            dirs.original.to_string_lossy().to_string(),
+            dirs.incoming.to_string_lossy().to_string(),
+            OperationMode::Move,
+            false,
+            None,
+            should_cancel,
+        )
+        .expect("cancelled merge should still return a report")
+    }
+
+    fn count_files(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .expect("read test directory")
+            .map(|entry| entry.expect("read test entry").path())
+            .map(|path| if path.is_dir() { count_files(&path) } else { 1 })
+            .sum()
+    }
+
+    #[test]
+    fn merge_cancelled_before_start_changes_nothing() {
+        let dirs = TestDirs::new("cancel-merge-start");
+        write_file(&dirs.incoming.join("file.txt"), "file");
+        write_file(&dirs.incoming.join("folder/nested.txt"), "nested");
+
+        let report = move_test_dirs_until(&dirs, &|| true);
+
+        assert!(report.cancelled);
+        assert_eq!(report.moved_files, 0);
+        assert_eq!(count_files(&dirs.original), 0);
+        assert_eq!(count_files(&dirs.incoming), 2);
+    }
+
+    #[test]
+    fn merge_cancelled_midway_keeps_moved_files_and_leaves_the_rest() {
+        // shared 在目标中已存在（走合并），fresh 不存在（走整目录转移），两条路径都要能停。
+        for folder in ["shared", "fresh"] {
+            let dirs = TestDirs::new(&format!("cancel-merge-midway-{folder}"));
+            fs::create_dir_all(dirs.original.join("shared")).expect("create shared directory");
+            for index in 0..5 {
+                write_file(&dirs.incoming.join(format!("{folder}/{index}.txt")), "data");
+            }
+
+            let report = move_test_dirs_until(&dirs, &|| count_files(&dirs.original) >= 2);
+
+            assert!(report.cancelled, "{folder}");
+            assert_eq!(report.moved_files, 2, "{folder}");
+            assert_eq!(count_files(&dirs.original), 2, "{folder}");
+            assert_eq!(count_files(&dirs.incoming), 3, "{folder}");
+
+            let resumed = move_test_dirs_until(&dirs, &|| false);
+
+            assert!(!resumed.cancelled, "{folder}");
+            assert_eq!(count_files(&dirs.original), 5, "{folder}");
+            assert_eq!(count_files(&dirs.incoming), 0, "{folder}");
+        }
+    }
+
+    #[test]
+    fn cancelling_after_the_last_file_reports_a_completed_merge() {
+        let dirs = TestDirs::new("cancel-merge-late");
+        write_file(&dirs.incoming.join("file.txt"), "file");
+
+        let report = move_test_dirs_until(&dirs, &|| count_files(&dirs.original) == 1);
+
+        assert!(!report.cancelled);
+        assert_eq!(report.moved_files, 1);
     }
 
     #[test]
@@ -1482,7 +1629,10 @@ mod tests {
         write_file(&dirs.incoming.join("folder/nested.txt"), "nested");
         fs::create_dir_all(dirs.incoming.join("empty")).expect("create empty directory");
 
-        assert_eq!(count_merge_tasks(&dirs.incoming).expect("count tasks"), 4);
+        assert_eq!(
+            count_merge_tasks(&dirs.incoming, &|| false).expect("count tasks"),
+            4
+        );
     }
 
     #[test]
@@ -1539,6 +1689,7 @@ mod tests {
             OperationMode::Copy,
             true,
             None,
+            &|| false,
         )
         .expect_err("missing directory should fail");
 
